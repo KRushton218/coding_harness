@@ -7,9 +7,9 @@ interface ModelSelectorProps {
 }
 
 const MODELS = [
-  { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4' },
-  { id: 'claude-3-5-sonnet-20241022', name: 'Claude 3.5 Sonnet' },
-  { id: 'claude-3-haiku-20240307', name: 'Claude 3 Haiku' },
+  { id: 'claude-sonnet-5-6', name: 'Claude Sonnet 5.6' },
+  { id: 'claude-opus-5-6', name: 'Claude Opus 5.6' },
+  { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5' },
 ];
 
 export const ModelSelector: React.FC<ModelSelectorProps> = ({ model, onModelChange }) => {

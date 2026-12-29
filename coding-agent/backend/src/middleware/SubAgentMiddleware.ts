@@ -3,11 +3,13 @@ import { v4 as uuidv4 } from 'uuid';
 import Anthropic from '@anthropic-ai/sdk';
 import { Middleware } from './types.js';
 import { ToolDefinition, ToolContext, ToolResult, ToolRegistry } from '../tools/ToolRegistry.js';
+import { ApprovalManager } from '../approval/index.js';
+import { DEFAULT_MODEL } from '../agent/models.js';
 
 const SpawnSubtaskSchema = z.object({
   prompt: z.string().describe('Clear, specific instructions for the subtask'),
   allowedTools: z.array(z.string()).optional().describe('List of tool names the subtask can use. Defaults to file tools only.'),
-  maxTokens: z.number().optional().describe('Maximum tokens for subtask response. Defaults to 4096.'),
+  maxTokens: z.number().optional().describe('Maximum output tokens per subtask response, including thinking. Defaults to 16000.'),
 });
 
 interface SubtaskResult {
@@ -22,13 +24,20 @@ export class SubAgentMiddleware implements Middleware {
   private client: Anthropic;
   private model: string;
   private toolRegistry: ToolRegistry;
+  private approvalManager: ApprovalManager;
   private apiKey: string | undefined;
 
-  constructor(toolRegistry: ToolRegistry, model = 'claude-sonnet-4-20250514', apiKey?: string) {
+  constructor(
+    toolRegistry: ToolRegistry,
+    approvalManager: ApprovalManager,
+    model = DEFAULT_MODEL,
+    apiKey?: string
+  ) {
     this.apiKey = apiKey;
     this.client = new Anthropic(apiKey ? { apiKey } : undefined);
     this.model = model;
     this.toolRegistry = toolRegistry;
+    this.approvalManager = approvalManager;
   }
 
   setApiKey(apiKey: string): void {
@@ -57,7 +66,7 @@ Best practices:
         const parsed = SpawnSubtaskSchema.parse(input);
         const subtaskId = uuidv4();
         const allowedTools = parsed.allowedTools || ['read_file', 'write_file', 'edit_file', 'list_directory'];
-        const maxTokens = parsed.maxTokens || 4096;
+        const maxTokens = parsed.maxTokens || 16000;
 
         context.emit('subtask_start', { id: subtaskId, prompt: parsed.prompt });
 
@@ -130,6 +139,16 @@ Work within the scope of the task - do not expand beyond what is asked.`;
         tools: toolSchemas.length > 0 ? toolSchemas as Anthropic.Tool[] : undefined,
       });
 
+      // A declined or cut-off response can hold incomplete tool calls, so run none of them
+      const stopReason: string | null = response.stop_reason;
+      if (stopReason === 'refusal') {
+        throw new Error('The model declined this subtask');
+      }
+      const types = response.content.map(block => block.type);
+      if (stopReason === 'max_tokens' && (types.includes('tool_use') || !types.includes('text'))) {
+        throw new Error('Subtask response was cut off at the token limit');
+      }
+
       // Check for tool use
       const toolUseBlocks = response.content.filter(
         (block): block is Anthropic.ToolUseBlock => block.type === 'tool_use'
@@ -144,10 +163,20 @@ Work within the scope of the task - do not expand beyond what is asked.`;
         for (const toolUse of toolUseBlocks) {
           const tool = allowedTools.find(t => t.name === toolUse.name);
           if (tool) {
+            const toolInput = toolUse.input as Record<string, unknown>;
+
+            if (!(await this.isApproved(toolUse.name, toolInput, context))) {
+              toolResults.push({
+                type: 'tool_result',
+                tool_use_id: toolUse.id,
+                content: 'Error: Tool execution denied by user',
+              });
+              continue;
+            }
+
             const result = await tool.execute(toolUse.input, context);
 
             // Track file operations
-            const toolInput = toolUse.input as Record<string, unknown>;
             if (toolUse.name === 'write_file' && result.success) {
               filesCreated.push(toolInput.path as string);
             } else if (toolUse.name === 'edit_file' && result.success) {
@@ -184,6 +213,30 @@ Work within the scope of the task - do not expand beyond what is asked.`;
       filesModified,
       success: true,
     };
+  }
+
+  /**
+   * Ask the user before a subtask runs a tool that needs approval. Uses the
+   * same rules and session trust as the main agent loop in Orchestrator.
+   */
+  private async isApproved(
+    toolName: string,
+    toolInput: Record<string, unknown>,
+    context: ToolContext
+  ): Promise<boolean> {
+    const { needsApproval, request } = this.approvalManager.checkApproval(
+      context.sessionId,
+      toolName,
+      toolInput
+    );
+    if (!needsApproval || !request) {
+      return true;
+    }
+
+    context.emit('approval_required', request);
+    const approved = await this.approvalManager.waitForApproval(request);
+    context.emit('approval_result', { requestId: request.requestId, approved });
+    return approved;
   }
 
   private zodToJsonSchema(schema: z.ZodType<unknown>): object {

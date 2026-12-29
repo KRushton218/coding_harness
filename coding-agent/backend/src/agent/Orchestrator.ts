@@ -90,6 +90,12 @@ export class Orchestrator {
       let textContent = '';
       const toolCalls: Array<{ id: string; name: string; input: string }> = [];
       let currentToolCall: { id: string; name: string; input: string } | null = null;
+      let stopReason: string | undefined;
+
+      // Assistant message content, in the order the model produced it. Thinking
+      // blocks have to go back unchanged and in place on the next request.
+      const assistantContent: ContentBlock[] = [];
+      let currentText: ContentBlock | null = null;
 
       for await (const event of this.llmClient.streamMessage(
         systemPrompt,
@@ -98,7 +104,14 @@ export class Orchestrator {
       )) {
         if (event.type === 'text' && event.text) {
           textContent += event.text;
+          if (!currentText) {
+            currentText = { type: 'text', text: '' };
+            assistantContent.push(currentText);
+          }
+          currentText.text += event.text;
           config.emit('text', { content: event.text });
+        } else if (event.type === 'thinking' && event.block) {
+          assistantContent.push(event.block);
         } else if (event.type === 'tool_use') {
           if (event.id && event.name) {
             // New tool call starting
@@ -107,9 +120,19 @@ export class Orchestrator {
             // Accumulating tool input JSON
             currentToolCall.input += event.text;
           }
-        } else if (event.type === 'content_block_stop' && currentToolCall) {
-          toolCalls.push(currentToolCall);
-          currentToolCall = null;
+        } else if (event.type === 'content_block_stop') {
+          currentText = null;
+          if (currentToolCall) {
+            toolCalls.push(currentToolCall);
+            assistantContent.push({
+              type: 'tool_use',
+              id: currentToolCall.id,
+              name: currentToolCall.name,
+            });
+            currentToolCall = null;
+          }
+        } else if (event.type === 'message_stop') {
+          stopReason = event.stopReason;
         } else if (event.type === 'usage_update' && event.usage) {
           // Update context usage with actual token counts from API
           const contextUsage = this.contextManager.updateUsage(sessionId, event.usage);
@@ -133,10 +156,13 @@ export class Orchestrator {
       // Accumulate text for checkpoint naming
       allTextContent += textContent;
 
-      // Build assistant message content
-      const assistantContent: ContentBlock[] = [];
-      if (textContent) {
-        assistantContent.push({ type: 'text', text: textContent });
+      // The model can decline a request part-way through. Its output is then
+      // incomplete, so run none of the tool calls and tell the user.
+      if (stopReason === 'refusal') {
+        const notice = 'The model declined this request.';
+        config.emit('text', { content: textContent ? `\n\n${notice}` : notice });
+        state.messages.push({ role: 'assistant', content: notice });
+        break;
       }
 
       // Process tool calls
@@ -148,12 +174,10 @@ export class Orchestrator {
           const parsedInput = JSON.parse(tc.input || '{}');
           allToolCalls.push({ name: tc.name, input: parsedInput });
 
-          assistantContent.push({
-            type: 'tool_use',
-            id: tc.id,
-            name: tc.name,
-            input: parsedInput,
-          });
+          const block = assistantContent.find(b => b.type === 'tool_use' && b.id === tc.id);
+          if (block) {
+            block.input = parsedInput;
+          }
         }
 
         // Add assistant message with tool calls
@@ -217,8 +241,12 @@ export class Orchestrator {
         // Add tool results as user message
         state.messages.push({ role: 'user', content: toolResults });
       } else if (textContent) {
-        // No tool calls, just text
-        state.messages.push({ role: 'assistant', content: textContent });
+        // No tool calls, just text (and any thinking that came with it)
+        const hasThinking = assistantContent.some(b => b.type !== 'text');
+        state.messages.push({
+          role: 'assistant',
+          content: hasThinking ? assistantContent : textContent,
+        });
       }
 
       // Note: Context usage is now updated in real-time via usage_update events

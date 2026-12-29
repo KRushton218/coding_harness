@@ -15,7 +15,7 @@ vi.mock('./LLMClient.js', () => {
     LLMClient: vi.fn().mockImplementation(() => ({
       streamMessage: vi.fn(),
       setModel: vi.fn(),
-      getModel: vi.fn().mockReturnValue('claude-sonnet-4-20250514'),
+      getModel: vi.fn().mockReturnValue('claude-sonnet-5-6'),
     })),
   };
 });
@@ -318,11 +318,74 @@ describe('Orchestrator', () => {
     });
   });
 
+  describe('thinking blocks', () => {
+    it('should send thinking back unchanged and in order with the tool results', async () => {
+      const execute = vi.fn(async (): Promise<ToolResult> => ({ success: true, output: 'contents' }));
+      middlewareManager.register({
+        name: 'Test',
+        systemPrompt: '',
+        tools: [{ name: 'read_file', description: '', inputSchema: z.object({}), execute }],
+      } as Middleware);
+
+      const thinking = { type: 'thinking' as const, thinking: '', signature: 'sig-1' };
+      mockLLMClient.streamMessage
+        .mockReturnValueOnce(createMockStream([
+          { type: 'thinking', block: thinking },
+          { type: 'content_block_stop' },
+          { type: 'text', text: 'Let me ' },
+          { type: 'text', text: 'look.' },
+          { type: 'content_block_stop' },
+          { type: 'tool_use', id: 'tool-1', name: 'read_file' },
+          { type: 'tool_use', text: '{"path":"/a.txt"}' },
+          { type: 'content_block_stop' },
+          { type: 'message_stop', stopReason: 'tool_use' },
+        ]))
+        .mockReturnValueOnce(createMockStream([
+          { type: 'text', text: 'Done' },
+          { type: 'content_block_stop' },
+          { type: 'message_stop', stopReason: 'end_turn' },
+        ]));
+
+      await orchestrator.processMessage('session-1', 'Read it', mockConfig);
+
+      const { messages } = orchestrator.getOrCreateState('session-1');
+      expect(messages[1].content).toEqual([
+        thinking,
+        { type: 'text', text: 'Let me look.' },
+        { type: 'tool_use', id: 'tool-1', name: 'read_file', input: { path: '/a.txt' } },
+      ]);
+      expect(messages[3]).toEqual({ role: 'assistant', content: 'Done' });
+    });
+  });
+
+  describe('refusals', () => {
+    it('should run no tool calls and tell the user when the model declines', async () => {
+      const execute = vi.fn();
+      middlewareManager.register({
+        name: 'Test',
+        systemPrompt: '',
+        tools: [{ name: 'read_file', description: '', inputSchema: z.object({}), execute }],
+      } as Middleware);
+      mockLLMClient.streamMessage.mockReturnValueOnce(createMockStream([
+        { type: 'tool_use', id: 'tool-1', name: 'read_file' },
+        { type: 'tool_use', text: '{"path":' },
+        { type: 'content_block_stop' },
+        { type: 'message_stop', stopReason: 'refusal' },
+      ]));
+
+      await orchestrator.processMessage('session-1', 'Hello', mockConfig);
+
+      expect(execute).not.toHaveBeenCalled();
+      expect(mockLLMClient.streamMessage).toHaveBeenCalledTimes(1);
+      expect(mockConfig.emit).toHaveBeenCalledWith('text', { content: 'The model declined this request.' });
+    });
+  });
+
   describe('setModel', () => {
     it('should delegate to LLMClient', () => {
-      orchestrator.setModel('claude-opus-4-20250514');
+      orchestrator.setModel('claude-opus-5-6');
 
-      expect(mockLLMClient.setModel).toHaveBeenCalledWith('claude-opus-4-20250514');
+      expect(mockLLMClient.setModel).toHaveBeenCalledWith('claude-opus-5-6');
     });
   });
 });

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
 import { z } from 'zod';
 import { SubAgentMiddleware } from './SubAgentMiddleware.js';
+import { ApprovalManager, ApprovalRequest, ApprovalResponse } from '../approval/index.js';
 import { ToolRegistry, ToolDefinition, ToolContext, ToolResult } from '../tools/ToolRegistry.js';
 
 // Mock uuid
@@ -25,6 +26,7 @@ vi.mock('@anthropic-ai/sdk', () => {
 describe('SubAgentMiddleware', () => {
   let middleware: SubAgentMiddleware;
   let toolRegistry: ToolRegistry;
+  let approvalManager: ApprovalManager;
   let mockContext: ToolContext;
   let mockAnthropicCreate: Mock;
 
@@ -45,7 +47,8 @@ describe('SubAgentMiddleware', () => {
     toolRegistry.register(createMockTool('edit_file'));
     toolRegistry.register(createMockTool('list_directory'));
 
-    middleware = new SubAgentMiddleware(toolRegistry);
+    approvalManager = new ApprovalManager();
+    middleware = new SubAgentMiddleware(toolRegistry, approvalManager);
 
     mockContext = {
       sessionId: 'test-session',
@@ -54,13 +57,28 @@ describe('SubAgentMiddleware', () => {
     };
   });
 
+  // Answer every approval request the way a user clicking in the UI would
+  const answerApprovals = (decision: ApprovalResponse['decision'], pattern?: string) => {
+    mockContext.emit = vi.fn((event: string, data: unknown) => {
+      if (event === 'approval_required') {
+        const { requestId } = data as ApprovalRequest;
+        queueMicrotask(() => approvalManager.handleResponse({ requestId, decision, pattern }));
+      }
+    });
+  };
+
+  const approvalRequests = () =>
+    (mockContext.emit as Mock).mock.calls
+      .filter((call: unknown[]) => call[0] === 'approval_required')
+      .map((call: unknown[]) => call[1] as ApprovalRequest);
+
   describe('constructor', () => {
     it('should initialize with default model', () => {
       expect(middleware.name).toBe('SubAgentMiddleware');
     });
 
     it('should accept custom model', () => {
-      const customMiddleware = new SubAgentMiddleware(toolRegistry, 'claude-opus-4-20250514');
+      const customMiddleware = new SubAgentMiddleware(toolRegistry, approvalManager, 'claude-opus-5-6');
       expect(customMiddleware).toBeDefined();
     });
   });
@@ -195,6 +213,7 @@ describe('SubAgentMiddleware', () => {
     });
 
     it('should track files created by write_file tool', async () => {
+      answerApprovals('allow_once');
       const writeFileTool = createMockTool('write_file', async () => ({
         success: true,
         output: 'File written',
@@ -223,6 +242,7 @@ describe('SubAgentMiddleware', () => {
     });
 
     it('should track files modified by edit_file tool', async () => {
+      answerApprovals('allow_once');
       const editFileTool = createMockTool('edit_file', async () => ({
         success: true,
         output: 'File edited',
@@ -320,9 +340,127 @@ describe('SubAgentMiddleware', () => {
     });
   });
 
+  describe('approval', () => {
+    // One response per batch of tool calls, then a final text response
+    const respondWithToolCalls = (...batches: Array<Array<{ name: string; input: object }>>) => {
+      batches.forEach((batch, b) => {
+        mockAnthropicCreate.mockResolvedValueOnce({
+          content: batch.map((call, i) => ({ type: 'tool_use', id: `tool-${b}-${i}`, ...call })),
+        });
+      });
+      mockAnthropicCreate.mockResolvedValueOnce({
+        content: [{ type: 'text', text: 'Done' }],
+      });
+    };
+
+    const registerSpy = (name: string) => {
+      const execute = vi.fn(async (): Promise<ToolResult> => ({ success: true, output: 'done' }));
+      toolRegistry.register(createMockTool(name, execute));
+      return execute;
+    };
+
+    it('should wait for approval before running a tool that needs it', async () => {
+      const execute = registerSpy('write_file');
+      respondWithToolCalls([{ name: 'write_file', input: { path: '/a.txt' } }]);
+
+      const asked = new Promise<ApprovalRequest>((resolve) => {
+        mockContext.emit = vi.fn((event: string, data: unknown) => {
+          if (event === 'approval_required') resolve(data as ApprovalRequest);
+        });
+      });
+
+      const pending = middleware.tools[0].execute({ prompt: 'Write' }, mockContext);
+      const request = await asked;
+      // Let anything that did not wait for the answer run first
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(request).toMatchObject({
+        sessionId: 'test-session',
+        toolName: 'write_file',
+        toolInput: { path: '/a.txt' },
+      });
+      expect(execute).not.toHaveBeenCalled();
+
+      approvalManager.handleResponse({ requestId: request.requestId, decision: 'allow_once' });
+      await pending;
+
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(mockContext.emit).toHaveBeenCalledWith('approval_result', {
+        requestId: request.requestId,
+        approved: true,
+      });
+    });
+
+    it('should not run a denied tool and should tell the model', async () => {
+      const execute = registerSpy('edit_file');
+      answerApprovals('deny');
+      respondWithToolCalls([{ name: 'edit_file', input: { path: '/a.txt' } }]);
+
+      const result = await middleware.tools[0].execute({ prompt: 'Edit' }, mockContext);
+
+      expect(execute).not.toHaveBeenCalled();
+      expect(JSON.parse(result.output).filesModified).toEqual([]);
+      const { messages } = mockAnthropicCreate.mock.calls[1][0];
+      expect(messages[2].content).toEqual([
+        { type: 'tool_result', tool_use_id: 'tool-0-0', content: 'Error: Tool execution denied by user' },
+      ]);
+    });
+
+    it('should ask before a shell command when the subtask is given execute_shell', async () => {
+      const execute = registerSpy('execute_shell');
+      answerApprovals('deny');
+      respondWithToolCalls([{ name: 'execute_shell', input: { command: 'npm test' } }]);
+
+      await middleware.tools[0].execute(
+        { prompt: 'Run tests', allowedTools: ['execute_shell'] },
+        mockContext
+      );
+
+      expect(approvalRequests()).toHaveLength(1);
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    it('should not ask again for a tool the user trusted in this session', async () => {
+      const execute = registerSpy('write_file');
+      answerApprovals('allow_tool');
+      respondWithToolCalls(
+        [{ name: 'write_file', input: { path: '/a.txt' } }],
+        [{ name: 'write_file', input: { path: '/b.txt' } }]
+      );
+
+      await middleware.tools[0].execute({ prompt: 'Write two files' }, mockContext);
+
+      expect(approvalRequests()).toHaveLength(1);
+      expect(execute).toHaveBeenCalledTimes(2);
+    });
+
+    it('should not ask for read-only tools', async () => {
+      respondWithToolCalls([{ name: 'read_file', input: { path: '/a.txt' } }]);
+
+      await middleware.tools[0].execute({ prompt: 'Read' }, mockContext);
+
+      expect(approvalRequests()).toHaveLength(0);
+    });
+  });
+
+  describe('incomplete responses', () => {
+    it.each(['refusal', 'max_tokens'])('should run no tool calls when stop_reason is %s', async (stop_reason) => {
+      answerApprovals('allow_once');
+      mockAnthropicCreate.mockResolvedValueOnce({
+        stop_reason,
+        content: [{ type: 'tool_use', id: 'tool-1', name: 'write_file', input: { path: '/a.txt' } }],
+      });
+
+      const result = await middleware.tools[0].execute({ prompt: 'Write' }, mockContext);
+
+      expect(result.success).toBe(false);
+      expect(approvalRequests()).toHaveLength(0);
+    });
+  });
+
   describe('setModel', () => {
     it('should update the model', () => {
-      middleware.setModel('claude-opus-4-20250514');
+      middleware.setModel('claude-opus-5-6');
       // Model is private, so we test by making a call and checking the request
       // This is tested indirectly through the execute calls
       expect(middleware).toBeDefined();

@@ -1,23 +1,31 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { ContextManager } from './ContextManager.js';
 
+// Not in MODEL_CONTEXT_WINDOWS, so it gets the 200K default the numbers below assume
+const MODEL_WITH_200K_WINDOW = 'unlisted-model';
+
 describe('ContextManager', () => {
   describe('constructor', () => {
     it('should use default values', () => {
       const manager = new ContextManager();
       expect(manager.getSoftLimit()).toBe(40);
       expect(manager.getWarnPercent()).toBe(32);
-      expect(manager.getMaxTokens()).toBe(200000); // default for claude-sonnet-4-20250514
+      expect(manager.getMaxTokens()).toBe(1000000); // default for claude-sonnet-5-6
     });
 
     it('should accept custom values', () => {
-      const manager = new ContextManager('claude-3-haiku-20240307', 50, 40);
+      const manager = new ContextManager('claude-haiku-5-5', 50, 40);
       expect(manager.getSoftLimit()).toBe(50);
       expect(manager.getWarnPercent()).toBe(40);
     });
 
     it('should set maxTokens based on model', () => {
-      const manager = new ContextManager('claude-3-opus-20240229');
+      const manager = new ContextManager('claude-opus-5-6');
+      expect(manager.getMaxTokens()).toBe(1000000);
+    });
+
+    it('should fall back to 200K tokens for an unlisted model', () => {
+      const manager = new ContextManager('unlisted-model');
       expect(manager.getMaxTokens()).toBe(200000);
     });
   });
@@ -26,7 +34,7 @@ describe('ContextManager', () => {
     let manager: ContextManager;
 
     beforeEach(() => {
-      manager = new ContextManager('claude-sonnet-4-20250514', 40, 32);
+      manager = new ContextManager(MODEL_WITH_200K_WINDOW, 40, 32);
     });
 
     it('should return zero for new session', () => {
@@ -122,17 +130,17 @@ describe('ContextManager', () => {
 
   describe('setModel', () => {
     it('should update maxTokens when model changes', () => {
-      const manager = new ContextManager('claude-3-haiku-20240307');
+      const manager = new ContextManager('unlisted-model');
       expect(manager.getMaxTokens()).toBe(200000);
 
-      manager.setModel('claude-3-opus-20240229');
-      expect(manager.getMaxTokens()).toBe(200000);
+      manager.setModel('claude-opus-5-6');
+      expect(manager.getMaxTokens()).toBe(1000000);
     });
   });
 
   describe('isWarning and isAtSoftLimit', () => {
     it('should check warning status for session', () => {
-      const manager = new ContextManager('claude-sonnet-4-20250514', 40, 32);
+      const manager = new ContextManager(MODEL_WITH_200K_WINDOW, 40, 32);
 
       // Below warning (32%)
       manager.updateUsage('session-1', { input_tokens: 60000, output_tokens: 0 });
@@ -144,7 +152,7 @@ describe('ContextManager', () => {
     });
 
     it('should check soft limit status for session', () => {
-      const manager = new ContextManager('claude-sonnet-4-20250514', 40, 32);
+      const manager = new ContextManager(MODEL_WITH_200K_WINDOW, 40, 32);
 
       // Below soft limit (40%)
       manager.updateUsage('session-1', { input_tokens: 75000, output_tokens: 0 });
@@ -236,7 +244,7 @@ describe('ContextManager', () => {
 
   describe('realistic usage scenario', () => {
     it('should track context usage through multiple API calls', () => {
-      const manager = new ContextManager('claude-sonnet-4-20250514', 40, 32);
+      const manager = new ContextManager(MODEL_WITH_200K_WINDOW, 40, 32);
       const sessionId = 'realistic-session';
 
       // First API call

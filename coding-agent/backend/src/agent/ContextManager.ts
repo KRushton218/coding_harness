@@ -5,6 +5,8 @@
  * The API provides exact input_tokens and output_tokens in streaming responses.
  */
 
+import { DEFAULT_MODEL, MODEL_CONTEXT_WINDOWS } from './models.js';
+
 export interface ContextUsage {
   /** Total input tokens used in this session */
   inputTokens: number;
@@ -25,17 +27,7 @@ export interface TokenUsageUpdate {
   output_tokens: number;
 }
 
-// Model context window sizes (as of 2025)
-const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
-  'claude-opus-4-5-20251101': 200000,
-  'claude-sonnet-4-20250514': 200000,
-  'claude-3-5-sonnet-20241022': 200000,
-  'claude-3-5-haiku-20241022': 200000,
-  'claude-3-opus-20240229': 200000,
-  'claude-3-sonnet-20240229': 200000,
-  'claude-3-haiku-20240307': 200000,
-};
-
+// Used for models that are not listed in MODEL_CONTEXT_WINDOWS
 const DEFAULT_MAX_TOKENS = 200000;
 
 export class ContextManager {
@@ -48,7 +40,7 @@ export class ContextManager {
   private sessionUsage = new Map<string, { inputTokens: number; outputTokens: number }>();
 
   constructor(
-    model = 'claude-sonnet-4-20250514',
+    model = DEFAULT_MODEL,
     softLimitPercent = 40,
     warnPercent = 32
   ) {

@@ -19,13 +19,13 @@ const filesystemMiddleware = new FilesystemMiddleware([process.cwd()]);
 middlewareManager.register(todoMiddleware);
 middlewareManager.register(filesystemMiddleware);
 
-const subAgentMiddleware = new SubAgentMiddleware(middlewareManager.getToolRegistry());
+const approvalManager = new ApprovalManager();
+const subAgentMiddleware = new SubAgentMiddleware(middlewareManager.getToolRegistry(), approvalManager);
 middlewareManager.register(subAgentMiddleware);
 
 const llmClient = new LLMClient();
 const contextManager = new ContextManager();
 const checkpointManager = new CheckpointManager();
-const approvalManager = new ApprovalManager();
 const orchestrator = new Orchestrator(
   middlewareManager,
   llmClient,
