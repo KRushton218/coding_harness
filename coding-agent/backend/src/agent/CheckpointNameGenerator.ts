@@ -1,4 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
+import { CHECKPOINT_NAME_MODEL } from './models.js';
 
 interface ToolCall {
   name: string;
@@ -201,13 +202,16 @@ Reply with ONLY the summary, no quotes or punctuation.`;
 
     try {
       const response = await this.client!.messages.create({
-        model: 'claude-3-5-haiku-20241022',
-        max_tokens: 20,
+        model: CHECKPOINT_NAME_MODEL,
+        // The model may think before it answers, and thinking counts toward this limit
+        max_tokens: 1024,
         messages: [{ role: 'user', content: prompt }],
       });
 
-      const text = response.content[0];
-      if (text.type === 'text') {
+      const text = response.content.find(
+        (block): block is Anthropic.TextBlock => block.type === 'text'
+      );
+      if (text) {
         return text.text.trim().replace(/[".]/g, '');
       }
     } catch (err) {

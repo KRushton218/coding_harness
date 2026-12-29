@@ -51,10 +51,10 @@ function App() {
     percentage: 0,
     warning: false,
     atSoftLimit: false,
-    maxTokens: 200000,
+    maxTokens: 1000000,
   });
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
-  const [model, setModel] = useState('claude-sonnet-4-20250514');
+  const [model, setModel] = useState('claude-sonnet-5-6');
   const [isProcessing, setIsProcessing] = useState(false);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [targetDirectory, setTargetDirectory] = useState('');

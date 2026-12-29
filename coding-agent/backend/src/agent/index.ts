@@ -1,3 +1,4 @@
+export * from './models.js';
 export * from './LLMClient.js';
 export * from './ContextManager.js';
 export * from './CheckpointManager.js';

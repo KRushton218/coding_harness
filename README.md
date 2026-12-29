@@ -17,7 +17,7 @@ A full-stack AI coding agent with a modern web UI, implementing research-backed 
 |-------|------------|
 | **Frontend** | React 18 + TypeScript + Vite + Tailwind CSS |
 | **Backend** | Node.js + Express + TypeScript |
-| **LLM** | Anthropic Claude API (Sonnet 4, Opus 4.5) |
+| **LLM** | Anthropic Claude API (Sonnet 5.6, Opus 5.6, Haiku 5.5) |
 | **Streaming** | Server-Sent Events (SSE) for real-time updates |
 | **Validation** | Zod schemas for tool inputs |
 
@@ -71,6 +71,7 @@ This agent implements the four principles identified in deep agent research for 
    - `spawn_subtask` creates isolated LLM conversations
    - Fresh context window prevents pollution
    - Configurable tool access per subtask
+   - Writes, edits and shell commands need the same approval as in the main loop
    - Returns structured summary to parent agent
 
 4. **Detailed Prompting (Middleware System)**
@@ -100,7 +101,7 @@ This agent implements the four principles identified in deep agent research for 
 
 #### UI Features
 - ✅ Dark/light theme toggle
-- ✅ Model selector (Claude Sonnet 4, Opus 4.5)
+- ✅ Model selector (Claude Sonnet 5.6, Opus 5.6, Haiku 5.5)
 - ✅ Target directory selector with tab completion
 - ✅ File preview modal for viewing code
 - ✅ Progress indicators for long-running operations
@@ -157,7 +158,7 @@ This agent implements the four principles identified in deep agent research for 
 
 - **API Key**: Enter via the UI on first launch, or set `ANTHROPIC_API_KEY` environment variable
 - **Target Directory**: Select the directory the agent should work in via the UI dropdown
-- **Model**: Choose between Claude Sonnet 4 (faster) or Opus 4.5 (more capable)
+- **Model**: Choose between Claude Sonnet 5.6 (default), Opus 5.6 (more capable) or Haiku 5.5 (faster)
 
 ### Running Tests
 

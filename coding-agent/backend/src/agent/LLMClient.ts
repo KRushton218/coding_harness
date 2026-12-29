@@ -1,4 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
+import { DEFAULT_MODEL } from './models.js';
 
 export interface Message {
   role: 'user' | 'assistant';
@@ -6,8 +7,11 @@ export interface Message {
 }
 
 export interface ContentBlock {
-  type: 'text' | 'tool_use' | 'tool_result';
+  type: 'text' | 'tool_use' | 'tool_result' | 'thinking' | 'redacted_thinking';
   text?: string;
+  thinking?: string;
+  signature?: string;
+  data?: string;
   id?: string;
   name?: string;
   input?: unknown;
@@ -22,8 +26,12 @@ export interface LLMClientConfig {
 }
 
 export interface StreamEvent {
-  type: 'text' | 'tool_use' | 'message_stop' | 'content_block_stop' | 'usage_update';
+  type: 'text' | 'tool_use' | 'thinking' | 'message_stop' | 'content_block_stop' | 'usage_update';
   text?: string;
+  /** Complete thinking block, to be sent back unchanged on the next request */
+  block?: ContentBlock;
+  /** Set on message_stop */
+  stopReason?: string;
   id?: string;
   name?: string;
   input?: unknown;
@@ -47,8 +55,9 @@ export class LLMClient {
   constructor(config: LLMClientConfig = {}) {
     this.apiKey = config.apiKey;
     this.client = new Anthropic(this.apiKey ? { apiKey: this.apiKey } : undefined);
-    this.model = config.model || 'claude-sonnet-4-20250514';
-    this.maxTokens = config.maxTokens || 8096;
+    this.model = config.model || DEFAULT_MODEL;
+    // Includes the model's thinking, so a low limit can cut off a large tool call
+    this.maxTokens = config.maxTokens || 128000;
   }
 
   setApiKey(apiKey: string): void {
@@ -79,6 +88,8 @@ export class LLMClient {
     // Track usage from streaming events
     let inputTokens = 0;
     let outputTokens = 0;
+    let stopReason: string | undefined;
+    let thinkingBlock: ContentBlock | null = null;
 
     for await (const event of stream) {
       if (event.type === 'message_start') {
@@ -90,28 +101,45 @@ export class LLMClient {
         }
       } else if (event.type === 'message_delta') {
         // message_delta contains cumulative output_tokens
-        const deltaEvent = event as { type: 'message_delta'; usage?: { output_tokens: number } };
+        const deltaEvent = event as {
+          type: 'message_delta';
+          delta?: { stop_reason?: string | null };
+          usage?: { output_tokens: number };
+        };
+        stopReason = deltaEvent.delta?.stop_reason ?? stopReason;
         if (deltaEvent.usage) {
           outputTokens = deltaEvent.usage.output_tokens;
         }
       } else if (event.type === 'content_block_delta') {
-        const delta = event.delta as { type: string; text?: string; partial_json?: string };
+        const delta = event.delta as { type: string; text?: string; partial_json?: string; thinking?: string; signature?: string };
         if (delta.type === 'text_delta') {
           yield { type: 'text', text: delta.text };
         } else if (delta.type === 'input_json_delta') {
           // Tool input streaming - accumulate in caller
           yield { type: 'tool_use', text: delta.partial_json };
+        } else if (delta.type === 'thinking_delta' && thinkingBlock) {
+          thinkingBlock.thinking = (thinkingBlock.thinking ?? '') + (delta.thinking ?? '');
+        } else if (delta.type === 'signature_delta' && thinkingBlock) {
+          thinkingBlock.signature = delta.signature;
         }
       } else if (event.type === 'content_block_start') {
-        const block = event.content_block as { type: string; id?: string; name?: string };
+        const block = event.content_block as { type: string; id?: string; name?: string; thinking?: string; signature?: string; data?: string };
         if (block.type === 'tool_use') {
           yield {
             type: 'tool_use',
             id: block.id,
             name: block.name,
           };
+        } else if (block.type === 'thinking') {
+          thinkingBlock = { type: 'thinking', thinking: block.thinking ?? '', signature: block.signature ?? '' };
+        } else if (block.type === 'redacted_thinking') {
+          thinkingBlock = { type: 'redacted_thinking', data: block.data };
         }
       } else if (event.type === 'content_block_stop') {
+        if (thinkingBlock) {
+          yield { type: 'thinking', block: thinkingBlock };
+          thinkingBlock = null;
+        }
         yield { type: 'content_block_stop' };
       } else if (event.type === 'message_stop') {
         // Emit final usage before message_stop
@@ -122,7 +150,7 @@ export class LLMClient {
             output_tokens: outputTokens,
           },
         };
-        yield { type: 'message_stop' };
+        yield { type: 'message_stop', stopReason };
       }
     }
   }
